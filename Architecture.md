@@ -2,42 +2,36 @@
 
 ## 1. Architecture Overview
 
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                         GitHub Actions (CI/CD)                          │
-│                                                                         │
-│  ┌─────────────┐   ┌──────────────┐   ┌────────────┐   ┌────────────┐ │
-│  │  Fetchers    │──▶│  Summarizer  │──▶│   Cache    │──▶│  Notifier  │ │
-│  │ (HN/RSS)    │   │  (Groq LLM)  │   │  (JSON)    │   │(Gmail SMTP)│ │
-│  └─────────────┘   └──────────────┘   └────────────┘   └────────────┘ │
-│        │                   │                                     │      │
-│  ┌─────┴─────┐    ┌───────┴───────┐                       ┌─────┴────┐ │
-│  │ HN API    │    │ Groq API      │                       │ Gmail    │ │
-│  │ Yahoo RSS │    │ qwen3.8-27b   │                       │ SMTP_SSL │ │
-│  │ Google RSS│    │ Google Trans.  │                       │ port 465 │ │
-│  └───────────┘    └───────────────┘                       └──────────┘ │
-└─────────────────────────────────────────────────────────────────────────┘
+### Daily Digest Pipeline
 
-┌─────────────────────────────────────────────────────────────────────────┐
-│                      Subscription System                                │
-│                                                                         │
-│  ┌──────────┐    ┌──────────────────┐    ┌─────────────┐    ┌────────┐ │
-│  │  GitHub   │───▶│  Cloudflare     │───▶│  GitHub     │───▶│ subs.  │ │
-│  │  Pages    │    │  Worker (proxy) │    │ repo_dispatch│   │  .yml  │ │
-│  │ (Web UI) │    │  (rate limited) │    │  event       │   │workflow│ │
-│  └──────────┘    └──────────────────┘    └─────────────┘    └────────┘ │
-└─────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph GA["GitHub Actions (CI/CD)"]
+        direction LR
+        F["Fetchers\n(HN/RSS)"] --> S["Summarizer\n(Groq LLM)"] --> C["Cache\n(JSON)"] --> N["Notifier\n(Gmail SMTP)"]
+    end
+
+    HN["HN API\nYahoo RSS\nGoogle RSS"] -.-> F
+    GROQ["Groq API\nqwen3.8-27b\nGoogle Trans."] -.-> S
+    GMAIL["Gmail\nSMTP_SSL\nport 465"] -.-> N
 ```
 
-### Mermaid Diagram
+### Subscription System
+
+```mermaid
+flowchart LR
+    GP["GitHub Pages\n(Web UI)"] --> CW["Cloudflare Worker\n(proxy, rate limited)"] --> RD["GitHub\nrepository_dispatch"] --> WF["subscribers.yml\nworkflow"]
+```
+
+### Full Pipeline (Detailed)
 
 ```mermaid
 flowchart TD
-    subgraph "Daily Digest Pipeline"
+    subgraph digest ["Daily Digest Pipeline"]
         A[GitHub Actions Cron] --> B[Fetch Articles]
-        B --> B1[HN API - Tech]
-        B --> B2[Yahoo RSS / Google News - Stocks]
-        B --> B3[Zillow·HousingWire·CNBC / Google News - Real Estate]
+        B --> B1[HN API — Tech]
+        B --> B2[Yahoo RSS / Google News — Stocks]
+        B --> B3[Zillow · HousingWire · CNBC / Google News — Real Estate]
         B1 --> C[Summarize via Groq LLM]
         B2 --> C
         B3 --> C
@@ -50,15 +44,15 @@ flowchart TD
         H --> I[Subscribers' Inboxes]
     end
 
-    subgraph "Subscription Flow"
+    subgraph sub ["Subscription Flow"]
         J[GitHub Pages Web UI] --> K[Cloudflare Worker Proxy]
         K --> L[GitHub repository_dispatch]
         L --> M[subscribers.yml Workflow]
-        M --> N[Update subscribers.json]
-        N --> O[Send Welcome/Goodbye Email]
+        M --> N2[Update subscribers.json]
+        N2 --> O[Send Welcome/Goodbye Email]
     end
 
-    subgraph "Deploy Pipeline"
+    subgraph deploy ["Deploy Pipeline"]
         P[Push to main] --> Q[Clear All Caches]
         Q --> R[Run Test Digest]
     end
@@ -88,50 +82,30 @@ flowchart TD
 
 ### Daily Digest Pipeline
 
-```
-1. LOAD SUBSCRIBERS
-   subscribers.json → list[Subscriber] (email, language, topics)
-   Test mode: override with EMAIL_TEST_TO env var
+```mermaid
+flowchart TD
+    S1["1. Load Subscribers\nsubscribers.json → list of Subscriber\nTest mode: override with EMAIL_TEST_TO"]
+    S2["2. Determine (Topic, Language) Combos\nLanguage-dependent: separate fetch per language\nLanguage-independent: fetch once, share"]
+    S3["3. Fetch Articles"]
+    S4["4. Summarize"]
+    S5["5. Save Article Cache\nSave once per topic (deduped)"]
+    S6["6. Send Emails\nSingle SMTP_SSL connection"]
 
-2. DETERMINE (TOPIC, LANGUAGE) COMBOS
-   For each subscriber's topics × language
-   Language-dependent topics (stocks, realestate): separate fetch per language
-   Language-independent topics (tech): fetch once, share across languages
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6
 
-3. FETCH ARTICLES
-   For each (topic, language) combo:
-   ├── Check article cache (data/cache/articles_YYYY-MM-DD_TOPIC.json)
-   ├── If cached → use cached articles
-   └── If not → fetch from source API/RSS
-       ├── Tech: HN API /topstories → fetch top 50 → filter non-tech → sort by score → top 5
-       ├── Stocks (en): Yahoo Finance RSS → keyword filter → impact score → top 5
-       ├── Stocks (ko): Google News Korea RSS (주식+코스피) → keyword filter → top 5
-       ├── Real Estate (en): Zillow + HousingWire + CNBC RSS → keyword filter → top 5
-       └── Real Estate (ko): Google News Korea RSS (부동산+아파트) → keyword filter → top 5
+    S3 --> CA{Article Cached?}
+    CA -- Yes --> CU[Use cached articles]
+    CA -- No --> FE[Fetch from source]
 
-4. SUMMARIZE
-   For each (topic, language) combo with articles:
-   ├── Check summary cache (data/cache/summaries_YYYY-MM-DD_LANG.json)
-   ├── Skip already-summarized articles
-   └── For uncached articles:
-       ├── Translate title to target language (Groq LLM)
-       ├── Extract body text (trafilatura)
-       ├── If extraction fails → use LLM knowledge (title-based explanation)
-       ├── Summarize body in 3 sentences (Groq API, qwen/qwen3.8-27b)
-       ├── Verify language correctness (_is_mostly_korean)
-       ├── If not target language → force translate (Groq → Google Translate fallback)
-       └── Save all summaries to cache (merge with existing)
+    FE --> T1["Tech: HN API → top 50\n→ filter non-tech → top 5"]
+    FE --> T2["Stocks (en): Yahoo Finance RSS\n→ keyword filter → top 5"]
+    FE --> T3["Stocks (ko): Google News Korea\n→ keyword filter → top 5"]
+    FE --> T4["Real Estate (en): Zillow+HousingWire+CNBC\n→ keyword filter → top 5"]
+    FE --> T5["Real Estate (ko): Google News Korea\n→ keyword filter → top 5"]
 
-5. SAVE ARTICLE CACHE
-   Save articles once per topic (deduped)
-
-6. SEND EMAILS
-   Open single SMTP_SSL connection
-   For each subscriber × topic:
-   ├── Build mobile-friendly HTML email
-   ├── Include: numbered articles, scores, comments, discussion links
-   ├── Include: unsubscribe link
-   └── Send via shared SMTP connection
+    S4 --> SC{Summary Cached?}
+    SC -- Yes --> SK[Skip]
+    SC -- No --> SU["Translate title → Extract body\n→ Summarize (Groq) → Verify language\n→ Force translate if needed\n→ Save to cache"]
 ```
 
 ---
@@ -256,36 +230,23 @@ This prevents different topics from overwriting each other's summaries in the sa
 
 ### End-to-End Flow
 
-```
-User (Browser)                Cloudflare Worker              GitHub                    Repository
-     │                              │                           │                          │
-     │  1. Fill form on             │                           │                          │
-     │     GitHub Pages             │                           │                          │
-     │                              │                           │                          │
-     │  2. POST {action, email,     │                           │                          │
-     │     language, topics}        │                           │                          │
-     │ ────────────────────────────▶│                           │                          │
-     │                              │                           │                          │
-     │                              │  3. Rate limit check      │                          │
-     │                              │     (IP-based)            │                          │
-     │                              │                           │                          │
-     │                              │  4. POST /repos/.../      │                          │
-     │                              │     dispatches             │                          │
-     │                              │  ────────────────────────▶│                          │
-     │                              │                           │                          │
-     │  5. 200 OK                   │  6. 204 No Content        │                          │
-     │ ◀────────────────────────────│◀─────────────────────────│                          │
-     │                              │                           │                          │
-     │  (Show success page)         │                           │  7. Trigger              │
-     │                              │                           │     subscribers.yml      │
-     │                              │                           │ ────────────────────────▶│
-     │                              │                           │                          │
-     │                              │                           │  8. Validate email       │
-     │                              │                           │  9. Add/remove/update    │
-     │                              │                           │     subscribers.json     │
-     │                              │                           │  10. git commit + push   │
-     │                              │                           │  11. Send welcome/       │
-     │                              │                           │      goodbye email       │
+```mermaid
+sequenceDiagram
+    participant U as User (Browser)
+    participant CW as Cloudflare Worker
+    participant GH as GitHub API
+    participant R as Repository
+
+    U->>CW: 1. POST {action, email, language, topics}
+    CW->>CW: 2. Rate limit check (IP-based)
+    CW->>GH: 3. POST /repos/.../dispatches
+    GH-->>CW: 4. 204 No Content
+    CW-->>U: 5. 200 OK (show success page)
+    GH->>R: 6. Trigger subscribers.yml
+    R->>R: 7. Validate email
+    R->>R: 8. Add/remove/update subscribers.json
+    R->>R: 9. git commit + push
+    R->>U: 10. Send welcome/goodbye email
 ```
 
 ### Components
@@ -322,22 +283,12 @@ User (Browser)                Cloudflare Worker              GitHub             
 
 The Groq LLM API enforces rate limits. The summarizer implements exponential backoff:
 
-```
-Retry strategy:
-  Max retries: 3
-  Base delay: 5 seconds
-  Delay formula: 5 * (attempt + 1) seconds
-  → Attempt 1: wait 5s
-  → Attempt 2: wait 10s
-  → Attempt 3: give up, return empty string
-
-On failure: article gets fallback summary or placeholder text
-```
-
 | Parameter | Value |
 |---|---|
-| `GROQ_MAX_RETRIES` | 3 |
-| `GROQ_RETRY_BASE_DELAY` | 5 seconds |
+| Max retries | 3 |
+| Base delay | 5 seconds |
+| Delay formula | `5 × (attempt + 1)` seconds → 5s, 10s, 15s |
+| On failure | Fallback summary or placeholder text |
 | Request timeout | 20 seconds |
 | Temperature | 0.3 |
 | Max tokens | 400 (summary), 100 (title translation) |
@@ -360,8 +311,6 @@ Implementation details:
 
 ### HN API (Retry)
 
-The tech fetcher includes retry logic for HN API calls:
-
 | Parameter | Value |
 |---|---|
 | Max retries | 3 (list endpoints), 1 (individual items) |
@@ -373,30 +322,37 @@ The tech fetcher includes retry logic for HN API calls:
 
 ## Appendix: File Structure
 
-```
-hackdigest/
-├── src/
-│   ├── main.py              # Entry point: orchestrates fetch → summarize → cache → email
-│   ├── models.py            # Data models: Article, Subscriber, Topic, Language
-│   ├── summarizer.py        # Groq LLM summarization + translation + language verification
-│   ├── notifier.py          # Gmail SMTP email sending (HTML templates, welcome/goodbye)
-│   ├── cache.py             # JSON file cache (articles + summaries, date-keyed)
-│   ├── subscribers.py       # Subscriber CRUD (load/save/add/remove/update from JSON)
-│   └── fetchers/
-│       ├── __init__.py      # Topic dispatcher + LANGUAGE_DEPENDENT_TOPICS set
-│       ├── tech.py          # HN API fetcher (top stories, score-sorted, non-tech filter)
-│       ├── stocks.py        # Yahoo Finance RSS (en) / Google News Korea (ko)
-│       └── realestate.py    # Zillow+HousingWire+CNBC (en) / Google News Korea (ko)
-├── worker/
-│   └── src/
-│       └── index.js         # Cloudflare Worker: subscription proxy with rate limiting
-├── docs/
-│   └── index.html           # GitHub Pages: subscription web UI (dark theme, i18n)
-├── .github/workflows/
-│   ├── daily-digest.yml     # Daily digest pipeline (security scan → fetch → summarize → email)
-│   ├── subscribers.yml      # Subscriber management (add/remove/update → commit → welcome email)
-│   └── clear-cache.yml      # Deploy pipeline (clear all caches → run test digest)
-├── subscribers.json          # Subscriber database (email, language, topics)
-├── data/cache/               # Runtime cache directory (gitignored, persisted via Actions Cache)
-└── requirements.txt          # Python dependencies
+```mermaid
+graph LR
+    subgraph src
+        main.py
+        models.py
+        summarizer.py
+        notifier.py
+        cache.py
+        subscribers.py
+        subgraph fetchers
+            __init__.py
+            tech.py
+            stocks.py
+            realestate.py
+        end
+    end
+
+    subgraph worker
+        index.js
+    end
+
+    subgraph docs
+        index.html
+    end
+
+    subgraph .github/workflows
+        daily-digest.yml
+        subscribers.yml
+        clear-cache.yml
+    end
+
+    subscribers.json
+    requirements.txt
 ```
